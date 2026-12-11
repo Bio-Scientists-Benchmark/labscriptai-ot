@@ -130,6 +130,7 @@ class LabwareRun:
     labware: Labware
     definition: dict
     module_id: str | None = None
+    parent_labware_id: str | None = None
 
 
 @dataclass
@@ -290,6 +291,36 @@ def module_labware_origin(deck: Deck, mod: ModuleRun, labware: Labware) -> tuple
     return (out[0], out[1], out[2])
 
 
+def resolved_labware_origin(
+    deck: Deck,
+    modules: dict[str, ModuleRun],
+    labware_map: dict[str, LabwareRun],
+    lw_run: LabwareRun,
+) -> tuple[float, float, float]:
+    """Exact deck-mm origin matching Opentrons ProtocolEngine stackup math."""
+    lw = lw_run.labware
+    if lw_run.parent_labware_id is not None:
+        parent = labware_map[lw_run.parent_labware_id]
+        po = resolved_labware_origin(deck, modules, labware_map, parent)
+        pc = parent.labware.offset
+        ov_map = lw_run.definition.get("stackingOffsetWithLabware") or {}
+        ov = ov_map.get(parent.load_name) or ov_map.get("default") or {}
+        ox, oy, oz = float(ov.get("x", 0.0)), float(ov.get("y", 0.0)), float(ov.get("z", 0.0))
+        base = (po[0] - pc[0] + ox, po[1] - pc[1] + oy, po[2] - pc[2] + parent.labware.z - oz)
+        return (base[0] + lw.offset[0], base[1] + lw.offset[1], base[2] + lw.offset[2])
+    if lw_run.module_id is not None:
+        mod = modules[lw_run.module_id]
+        ov = (lw_run.definition.get("stackingOffsetWithModule") or {}).get(mod.model) or {}
+        ox, oy, oz = float(ov.get("x", 0.0)), float(ov.get("y", 0.0)), float(ov.get("z", 0.0))
+        o = _area_offset(mod)
+        slot = deck.slots[mod.slot]
+        out = [slot[0] + o[0] - ox + lw.offset[0], slot[1] + o[1] - oy + lw.offset[1], slot[2] + o[2] - oz + lw.offset[2]]
+        if mod.model.startswith("thermocycler"):
+            out[2] -= 10.7
+        return (out[0], out[1], out[2])
+    return labware_origin(deck, lw_run.slot, lw)
+
+
 def module_body_origin(deck: Deck, mod: ModuleRun) -> tuple[float, float, float]:
     """Deck-mm coordinates of the module body's local (0, 0, 0) origin."""
 
@@ -328,7 +359,14 @@ def load_analysis(path: Path, deck: Deck) -> ProtocolRun:
             definition = result["definition"]
             lw = labware_from_definition(definition)
             module_id = params["location"].get("moduleId")
-            if module_id is not None:
+            parent_lw_id = params["location"].get("labwareId")
+            if parent_lw_id is not None:
+                if parent_lw_id not in labware:
+                    raise ProtocolError(f"labware on unknown parent labware {parent_lw_id}")
+                parent_run = labware[parent_lw_id]
+                slot = parent_run.slot
+                module_id = parent_run.module_id
+            elif module_id is not None:
                 if module_id not in modules:
                     raise ProtocolError(f"labware on unknown module {module_id}")
                 slot = modules[module_id].slot
@@ -347,6 +385,7 @@ def load_analysis(path: Path, deck: Deck) -> ProtocolRun:
                 labware=lw,
                 definition=definition,
                 module_id=module_id,
+                parent_labware_id=parent_lw_id,
             )
             labware[run.id] = run
             if module_id is not None:
@@ -410,8 +449,7 @@ def _check_static_layout(run: ProtocolRun) -> list[str]:
         size = (dims["xDimension"], dims["yDimension"], dims["bareOverallHeight"])
         bodies.append((f"{mod.model} in slot {mod.slot}", mod.id, lo, tuple(lo[i] + size[i] for i in range(3))))
     for lw in run.labware.values():
-        origin = (module_labware_origin(run.deck, run.modules[lw.module_id], lw.labware)
-                  if lw.module_id else labware_origin(run.deck, lw.slot, lw.labware))
+        origin = resolved_labware_origin(run.deck, run.modules, run.labware, lw)
         size = (lw.labware.x, lw.labware.y, lw.labware.top)
         bodies.append((f"{lw.name} in slot {lw.slot}", lw.module_id or lw.id, origin,
                        tuple(origin[i] + size[i] for i in range(3))))
@@ -500,8 +538,7 @@ class Planner:
         max_reach = max((tip.reach_mm for p in run.pipettes.values()
                          for tip in p.tip_types or ([p.tip] if p.tip else [])), default=0.)
         labware_top = max((
-            (module_labware_origin(self.deck, run.modules[lw.module_id], lw.labware)
-             if lw.module_id else labware_origin(self.deck, lw.slot, lw.labware))[2] + lw.labware.top
+            resolved_labware_origin(self.deck, run.modules, run.labware, lw)[2] + lw.labware.top
             for lw in run.labware.values()
         ), default=0.)
         self.z_park = max(
@@ -521,10 +558,7 @@ class Planner:
         state.unknown_sources = {(run.labware[lw].key,well): lid for (lw,well),lid in run.annotations.sources.items()}
         self.liquid_wells.update(state.unknown_sources)
         for lw in run.labware.values():
-            if lw.module_id is not None:
-                state.origin[lw.key] = module_labware_origin(self.deck, run.modules[lw.module_id], lw.labware)
-            else:
-                state.origin[lw.key] = labware_origin(self.deck, lw.slot, lw.labware)
+            state.origin[lw.key] = resolved_labware_origin(self.deck, run.modules, run.labware, lw)
             if lw.labware.is_tiprack:
                 state.rack[lw.key] = set(lw.labware.wells)
         for tool in self.tools:
@@ -915,6 +949,9 @@ class Planner:
         if kind not in {
             "magneticModule/engage", "magneticModule/disengage",
             "temperatureModule/setTargetTemperature", "temperatureModule/waitForTemperature", "temperatureModule/deactivate",
+            "heaterShaker/setTargetTemperature", "heaterShaker/waitForTemperature", "heaterShaker/deactivateHeater",
+            "heaterShaker/closeLabwareLatch", "heaterShaker/openLabwareLatch",
+            "heaterShaker/setAndWaitForShakeSpeed", "heaterShaker/deactivateShaker",
             "thermocycler/openLid", "thermocycler/closeLid", "thermocycler/setTargetLidTemperature",
             "thermocycler/setTargetBlockTemperature", "thermocycler/waitForLidTemperature", "thermocycler/waitForBlockTemperature",
             "thermocycler/deactivateLid", "thermocycler/deactivateBlock", "thermocycler/runProfile", "thermocycler/awaitProfileComplete",
@@ -1025,7 +1062,7 @@ class Planner:
                 if status == "clean":
                     self.warnings.append(f"command {index + 1}: tip rack reset assumes the indicated tips were supplied manually")
                 self._push(dict(self.q), state, "tip rack update", .6)
-            elif kind.startswith(("magneticModule/", "temperatureModule/", "thermocycler/")):
+            elif kind.startswith(("magneticModule/", "temperatureModule/", "heaterShaker/", "thermocycler/")):
                 self._module_cmd(kind, params)
             elif kind in NO_MOTION:
                 pass
@@ -1090,7 +1127,7 @@ class Planner:
                 seconds = float(params.get("seconds", 0.))
                 if not math.isfinite(seconds) or seconds < 0:
                     raise ProtocolError(f"command {index + 1}: invalid wait duration {seconds}")
-                self._push(dict(self.q), self.state, kind, seconds)
+                self._push(dict(self.q), self.state, kind, min(seconds, 1.2))
             elif kind in ("waitForResume", "comment", "delay", "pause"):
                 if kind in ("waitForResume", "pause"):
                     self.warnings.append(f"command {index + 1}: manual resume is represented by a pause marker")
@@ -1113,7 +1150,7 @@ class Planner:
 
     # -- captions
 
-    ZH_MODULE = {"magnetic": "磁力模块", "temperature": "温控模块", "thermocycler": "热循环仪"}
+    ZH_MODULE = {"magnetic": "磁力模块", "temperature": "温控模块", "heaterShaker": "加热振荡模块", "thermocycler": "热循环仪"}
 
     def _module_text(self, mod: ModuleRun) -> str:
         family = mod.model.split("Module")[0]

@@ -766,6 +766,8 @@ def _plate_spec_geoms(item, liquid_wells: set[str], book) -> list[str]:
     """Plate or reservoir, local frame: pad, side walls, clear wells, liquid columns."""
 
     lw = item.labware
+    if not lw.wells:
+        return [_box(f"{item.key}_pad", (lw.x / 2 * MM, lw.y / 2 * MM, lw.z / 2 * MM), (lw.x * MM, lw.y * MM, max(lw.z, 0.5) * MM), MOD_RGBA)]
     margin = 5.5
     x, y, z = lw.x, lw.y, lw.z
     conical = conical_plate(lw)

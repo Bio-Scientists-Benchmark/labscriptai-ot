@@ -986,10 +986,14 @@ class Planner:
         here = self._site_mm(self.q, "gripper")
         if here[2] < Z_PARK_MM - 1e-6:
             self._move_site("gripper", (here[0], here[1], Z_PARK_MM), "rise")
+        src_stack = self._stack_below(before.parent[lw.key], before)
+        dst_stack = self._stack_below(dest, before)
         q = dict(self.q)
         q["jaw_f"], q["jaw_b"] = -flex_shell.JAW_OPEN, flex_shell.JAW_OPEN
         q.update(self._tool_q(q, "gripper", (src[0], src[1], Z_PARK_MM)))
-        self._push(q, self.state, "over labware")
+        descend_state = self.state.copy()
+        descend_state.seated = tuple(src_stack)
+        self._push(q, descend_state, "over labware")
         self._move_site("gripper", src, "descend")
         q = dict(self.q)
         q["jaw_f"], q["jaw_b"] = -L.y * MM / 2, L.y * MM / 2
@@ -997,7 +1001,7 @@ class Planner:
         state.held = lw.key
         state.riders = riders
         state.grip_off = (pick_off["x"], pick_off["y"], pick_off["z"])
-        state.seated = tuple(self._stack_below(before.parent[lw.key], before) + self._stack_below(dest, before))
+        state.seated = tuple(src_stack + dst_stack)
         self._push(q, state, "grip")
         self._move_site("gripper", (src[0], src[1], Z_PARK_MM), "lift")
         self._move_site("gripper", (dst[0], dst[1], Z_PARK_MM), "carry")
@@ -1005,11 +1009,14 @@ class Planner:
         q = dict(self.q)
         q["jaw_f"], q["jaw_b"] = -flex_shell.JAW_OPEN, flex_shell.JAW_OPEN
         state = landed(self.state.copy())
-        state.held, state.riders, state.seated, state.grip_off = None, (), (), (0.0, 0.0, 0.0)
+        state.held, state.riders, state.seated, state.grip_off = None, (), tuple(dst_stack), (0.0, 0.0, 0.0)
         for key in (lw.key, *riders):
             q.update(self._labware_q(key, state.origin[key]))
         self._push(q, state, "release")
         self._move_site("gripper", (dst[0], dst[1], Z_PARK_MM), "clear")
+        clear_state = self.state.copy()
+        clear_state.seated = ()
+        self._push(dict(self.q), clear_state, "clear", 0.0)
         self.context["gripper"] = None
 
     def _home(self) -> None:
