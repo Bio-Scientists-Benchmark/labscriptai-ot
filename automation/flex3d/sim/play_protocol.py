@@ -189,6 +189,12 @@ class Scene:
             self.tip_end_sites[pip.tool] = [_id(model, mujoco.mjtObj.mjOBJ_SITE, n) for n in site_names[pip.tool]]
         self.lids = {m.key: _id(model, G, f"{m.key}_lid") for m in run.modules.values()
                      if m.lid_mm and mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, f'{m.key}_detail_lid') < 0}
+        self.labware_geoms: dict[str, list[int]] = {}
+        for lw in run.labware.values():
+            body_name = f"{lw.key}_carrier" if lw.id in run.carried else f"{lw.key}_lw"
+            bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, body_name)
+            if bid >= 0:
+                self.labware_geoms[lw.key] = [g for g in range(model.ngeom) if model.geom_bodyid[g] == bid]
         from sim.flex_module_assets import ModuleMotion
         self.module_motion = ModuleMotion(model, run)
         # The model builds one pipette body per mount the run loads (an empty
@@ -240,6 +246,9 @@ class Scene:
             m.geom_rgba[gid, 3] = LIQUID_ALPHA
         for key, gid in self.lids.items():
             if key not in state.lid_closed:
+                m.geom_rgba[gid, 3] = 0.0
+        for key in state.hidden_labware:
+            for gid in self.labware_geoms.get(key, ()):
                 m.geom_rgba[gid, 3] = 0.0
         self.module_motion.apply(state)
         for key, wells in self.rack.items():

@@ -1216,7 +1216,7 @@ def gripper_body(book: AssetBook, z_range: str, jaw_f_range: str, jaw_b_range: s
     tool = TOOL_BY_NAME["gripper"]
     w = GRIPPER_W
     front, back = GRIPPER_FRONT, MOUNT_Y
-    base_lo, base_hi = 0.070, 0.106
+    base_lo, base_hi = 0.092, 0.112
     top = PIPETTE_BOTTOM + PIPETTE_H
     z_notch, fillet = 0.205, 0.016
     yn = back - 0.030

@@ -40,6 +40,7 @@ MODULE_FIXTURES = {
     "magneticBlockV1": "magneticBlockV1",
     "thermocyclerModuleV2": "thermocyclerModuleV2Front",
     "absorbanceReaderV1": "absorbanceReaderV1",
+    "flexStackerModuleV1": "flexStackerModuleV1",
 }
 # Border of module housing drawn round the labware interface, mm at most.
 MODULE_MARGIN_MM = 4.0
@@ -282,7 +283,8 @@ def load_module(model: str, slot: str, key: str, label: str = "", deck_path: Pat
     cutouts = {c["id"]: c["position"] for c in raw["locations"]["cutouts"]}
     areas = {a["id"]: a for a in raw["locations"]["addressableAreas"]}
     fixture = next(f for f in raw["cutoutFixtures"] if f["id"] == MODULE_FIXTURES[model])
-    cutout = f"cutout{slot}"
+    cutout_slot = f"{slot[0]}3" if (model == "flexStackerModuleV1" and len(slot) == 2 and slot[1] == "4") else slot
+    cutout = f"cutout{cutout_slot}"
     provided = fixture["providesAddressableAreas"].get(cutout)
     if not provided:
         raise ValueError(f"{model} cannot be loaded in {slot}")
@@ -296,12 +298,13 @@ def load_module(model: str, slot: str, key: str, label: str = "", deck_path: Pat
         min(MODULE_MARGIN_MM, max(0.0, (float(dims["xDimension"]) - ix) / 2)),
         min(MODULE_MARGIN_MM, max(0.0, (float(dims["yDimension"]) - iy) / 2)),
     )
-    rim = float(fixture.get("height") or origin[2])
+    rim = max(origin[2], float(fixture.get("height") or origin[2]))
+    display_slot = f"{cutout_slot[0]}4" if model == "flexStackerModuleV1" else slot
     return Module(
         key=key,
         model=model,
         module_type=definition["moduleType"],
-        slot=slot,
+        slot=display_slot,
         area=area["id"],
         area_mm=origin,
         interface=(ix, iy),

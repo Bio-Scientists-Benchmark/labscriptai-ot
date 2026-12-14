@@ -109,6 +109,7 @@ MODULE_NAMES = {
     "magneticBlockType": "磁力架",
     "thermocyclerModuleType": "PCR 仪",
     "absorbanceReaderType": "酶标仪",
+    "flexStackerModuleType": "自动堆叠模块",
 }
 MODULE_ACTIONS = {
     "setTargetTemperature": "设定温度",
@@ -131,8 +132,20 @@ MODULE_ACTIONS = {
     "runExtendedProfile": "运行温度程序",
     "initialize": "初始化",
     "read": "读板",
+    "setStoredLabware": "装载堆叠耗材",
+    "retrieve": "出仓送板",
+    "store": "入仓收纳",
+    "fill": "补充耗材",
+    "empty": "清空堆叠仓",
 }
-MODULE_PREFIXES = ("heaterShaker/", "temperatureModule/", "thermocycler/", "magneticModule/", "absorbanceReader/")
+MODULE_PREFIXES = (
+    "heaterShaker/",
+    "temperatureModule/",
+    "thermocycler/",
+    "magneticModule/",
+    "absorbanceReader/",
+    "flexStacker/",
+)
 
 # Where a labware sits: ("slot", "D1"), ("module", module key) or ("labware", labware key).
 Parent = tuple[str, str]
@@ -197,6 +210,7 @@ class ProtocolRun:
     chutes: dict[str, TrashBin] = field(default_factory=dict)
     chute: WasteChute | None = None
     annotations: LiquidAnnotations | None = None
+    initially_hidden: set[str] = field(default_factory=set)
 
     def by_key(self, key: str) -> LabwareRun:
         return next(lw for lw in self.labware.values() if lw.key == key)
@@ -218,7 +232,15 @@ class ProtocolRun:
         lw = run.labware
         kind, ref = parent
         if kind == "slot":
-            base = self.deck.slots[ref]
+            if ref in self.chutes:
+                cbin = self.chutes[ref]
+                base = (
+                    cbin.origin_mm[0] - lw.x / 2,
+                    cbin.origin_mm[1] - lw.y / 2,
+                    cbin.origin_mm[2],
+                )
+            else:
+                base = self.deck.slots[ref]
         elif kind == "module":
             mod = self.module_by_key(ref)
             ov = lw.on_module.get(mod.model, (0.0, 0.0, 0.0))
@@ -326,7 +348,35 @@ def load_analysis(path: Path, deck: Deck) -> ProtocolRun:
     trash: dict[str, TrashBin] = {}
     chutes: dict[str, TrashBin] = {}
     moved: list[str] = []
+    initially_hidden: set[str] = set()
     modules: dict[str, Module] = {}
+
+    def _register_stacker_labware(
+        lw_id: str,
+        definition: dict,
+        parent: Parent,
+        slot: str,
+        load_name: str,
+    ) -> LabwareRun:
+        if lw_id in labware:
+            return labware[lw_id]
+        lw_obj = labware_from_definition(definition)
+        run_lw = LabwareRun(
+            id=lw_id,
+            key=f"lw{len(labware) + 1}",
+            load_name=load_name,
+            name=definition.get("metadata", {}).get("displayName") or load_name,
+            slot=slot,
+            labware=lw_obj,
+            definition=definition,
+            parent=parent,
+            height=lw_obj.top,
+        )
+        labware[lw_id] = run_lw
+        initially_hidden.add(run_lw.key)
+        if lw_id not in moved:
+            moved.append(lw_id)
+        return run_lw
 
     def parent_key(location, what: str) -> tuple[Parent, str]:
         """The parent by scene key, and the deck slot under it."""
@@ -403,14 +453,71 @@ def load_analysis(path: Path, deck: Deck) -> ProtocolRun:
                     f"addressable area {name} is not one this scene draws "
                     f"(trash bins: {sorted(bins)}, waste chutes: {sorted(chute_slots)})"
                 )
+        elif kind in ("flexStacker/setStoredLabware", "flexStacker/fill"):
+            mod_id = params.get("moduleId", "")
+            mod = modules.get(mod_id)
+            if mod is not None:
+                pdef = result.get("primaryLabwareDefinition")
+                adef = result.get("adapterLabwareDefinition")
+                ldef = result.get("lidLabwareDefinition")
+                p_name = (
+                    (params.get("primaryLabware") or {}).get("loadName")
+                    or ((pdef or {}).get("parameters") or {}).get("loadName")
+                    or "stacker_labware"
+                )
+                a_name = (
+                    (params.get("adapterLabware") or {}).get("loadName")
+                    or ((adef or {}).get("parameters") or {}).get("loadName")
+                    or "stacker_adapter"
+                )
+                l_name = (
+                    (params.get("lidLabware") or {}).get("loadName")
+                    or ((ldef or {}).get("parameters") or {}).get("loadName")
+                    or "stacker_lid"
+                )
+                for item in result.get("storedLabware") or []:
+                    parent: Parent = ("module", mod.key)
+                    if item.get("adapterId") and isinstance(adef, dict):
+                        adp_run = _register_stacker_labware(
+                            item["adapterId"], adef, parent, mod.slot, a_name
+                        )
+                        parent = ("labware", adp_run.key)
+                    if item.get("primaryLabwareId") and isinstance(pdef, dict):
+                        pri_run = _register_stacker_labware(
+                            item["primaryLabwareId"], pdef, parent, mod.slot, p_name
+                        )
+                        if item.get("lidId") and isinstance(ldef, dict):
+                            _register_stacker_labware(
+                                item["lidId"], ldef, ("labware", pri_run.key), mod.slot, l_name
+                            )
         elif kind == "moveLabware":
             if params.get("strategy") == "usingGripper" and params["labwareId"] not in moved:
                 moved.append(params["labwareId"])
+            new_loc = params.get("newLocation")
+            if isinstance(new_loc, dict):
+                area_name = new_loc.get("addressableAreaName")
+                if area_name and area_name in chute_slots:
+                    chutes[area_name] = chute_slots[area_name]
     title = raw.get("metadata", {}).get("protocolName") or path.stem
     # The deck definition lists possible fixtures, not installed ones. Drawing
     # its optional chute unconditionally overlaps a trash bin or labware in D3.
     chute = next(iter(chute_bodies.values()), None) if chutes else None
-    run = ProtocolRun(path, title, labware, pipettes, liquids, raw["commands"], trash, moved, deck, modules=modules, chutes=chutes, chute=chute, annotations=annotations)
+    run = ProtocolRun(
+        path,
+        title,
+        labware,
+        pipettes,
+        liquids,
+        raw["commands"],
+        trash,
+        moved,
+        deck,
+        modules=modules,
+        chutes=chutes,
+        chute=chute,
+        annotations=annotations,
+        initially_hidden=initially_hidden,
+    )
     _settle(run)
     return run
 
@@ -425,7 +532,7 @@ def _settle(run: ProtocolRun) -> None:
 
     by_key = {lw.key: lw for lw in run.labware.values()}
     parent = {lw.key: lw.parent for lw in run.labware.values()}
-    carried: set[str] = set()
+    carried: set[str] = set(run.initially_hidden)
     placed: list[tuple[str, Parent]] = list(parent.items())
 
     def riders(key: str) -> list[str]:
@@ -438,7 +545,7 @@ def _settle(run: ProtocolRun) -> None:
         params = cmd["params"]
         lw = run.labware[params["labwareId"]]
         kind, ref = _location(params["newLocation"], f"moveLabware {lw.name}")
-        if kind == "slot" and ref not in run.deck.slots:
+        if kind == "slot" and ref not in run.deck.slots and ref not in run.chutes:
             raise ProtocolError(f"moveLabware {lw.name}: slot {ref} is not one of the twelve deck slots")
         dest = (kind, ref if kind == "slot" else (run.modules[ref].key if kind == "module" else run.labware[ref].key))
         carried.update([lw.key, *riders(lw.key)])
@@ -490,6 +597,8 @@ class State:
     seated: tuple[str, ...] = ()
     # Gripper ``pickUpOffset`` of the held labware: jaw centre minus labware centre at grip height.
     grip_off: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    # Labware parked inside a Flex Stacker hopper or discarded down the Waste Chute.
+    hidden_labware: set[str] = field(default_factory=set)
 
     def copy(self) -> "State":
         return copy.deepcopy(self)
@@ -633,6 +742,7 @@ class Planner:
         self.cmd = -1
 
         state = State()
+        state.hidden_labware = set(run.initially_hidden)
         if run.annotations:
             state.unknown_sources = {(run.labware[lw].key,well): lid for (lw,well),lid in run.annotations.sources.items()}
             self.liquid_wells.update(state.unknown_sources)
@@ -709,7 +819,7 @@ class Planner:
         return state.origin[key][2] + self.run.by_key(key).height
 
     def _deck_top(self, state: State) -> float:
-        aboard = {state.held, *state.riders}
+        aboard = {state.held, *state.riders, *state.hidden_labware}
         tops = [self._top(lw.key, state) for lw in self.run.labware.values() if lw.key not in aboard]
         tops += [b.origin_mm[2] + b.size_mm[2] for b in self.run.trash.values()]
         tops += [m.lid_mm if m.key in state.lid_closed else m.top for m in self.run.modules.values()]
@@ -749,7 +859,10 @@ class Planner:
         """For each nozzle, the (labware key, well) whose opening it is over."""
 
         out: list[tuple[str, str] | None] = []
-        stack = sorted(self.run.labware.values(), key=lambda lw: -self._top(lw.key, state))
+        stack = sorted(
+            (lw for lw in self.run.labware.values() if lw.key not in state.hidden_labware),
+            key=lambda lw: -self._top(lw.key, state),
+        )
         for x, y in self.nozzles_mm(tool, site_mm):
             hit = None
             for lw in stack:
@@ -962,6 +1075,8 @@ class Planner:
             for key in (lw.key, *riders):
                 o = before.origin[key]
                 state.origin[key] = tuple(o[i] + shift[i] for i in range(3))
+            if dest[0] == "slot" and dest[1] in self.run.chutes:
+                state.hidden_labware.update([lw.key, *riders])
             return state
 
         if strategy != "usingGripper":
@@ -1096,6 +1211,7 @@ class Planner:
                 self._push(dict(self.q), self.state, "pause", 0.8)
             elif kind.startswith(MODULE_PREFIXES):
                 state = self.state
+                q = dict(self.q)
                 mod = self.run.modules.get(params.get("moduleId", ""))
                 if mod is not None and kind in ("thermocycler/openLid", "thermocycler/closeLid"):
                     state = state.copy()
@@ -1107,7 +1223,40 @@ class Planner:
                 elif mod is not None and kind in ('absorbanceReader/openLid', 'absorbanceReader/closeLid'):
                     state = state.copy()
                     state.module_lid[mod.key] = float(kind.endswith('closeLid'))
-                self._push(dict(self.q), state, "module", 0.6)
+                elif mod is not None and kind == "flexStacker/retrieve":
+                    state = state.copy()
+                    adp_id = result.get("adapterId")
+                    pri_id = result.get("labwareId") or result.get("primaryLabwareId")
+                    lid_id = result.get("lidId")
+                    cur_parent: Parent = ("module", mod.key)
+                    for lid in (adp_id, pri_id, lid_id):
+                        if lid and lid in self.run.labware:
+                            lw_r = self.run.labware[lid]
+                            state.hidden_labware.discard(lw_r.key)
+                            state.parent[lw_r.key] = cur_parent
+                            state.origin[lw_r.key] = self.run.placement(lw_r.key, cur_parent, state.origin)
+                            if lw_r.key in self.moved_keys:
+                                q.update(self._labware_q(lw_r.key, state.origin[lw_r.key]))
+                            cur_parent = ("labware", lw_r.key)
+                elif mod is not None and kind == "flexStacker/store":
+                    state = state.copy()
+                    to_hide: list[str] = []
+                    for lid in (result.get("adapterId"), result.get("primaryLabwareId"), result.get("lidId")):
+                        if lid and lid in self.run.labware:
+                            k = self.run.labware[lid].key
+                            to_hide.extend([k, *self._riders(k, state)])
+                    if not to_hide:
+                        for lw_r in self.run.labware.values():
+                            if state.parent.get(lw_r.key) == ("module", mod.key):
+                                to_hide.extend([lw_r.key, *self._riders(lw_r.key, state)])
+                    state.hidden_labware.update(to_hide)
+                elif mod is not None and kind == "flexStacker/empty":
+                    state = state.copy()
+                    for lw_r in self.run.labware.values():
+                        if state.parent.get(lw_r.key) == ("module", mod.key):
+                            state.hidden_labware.add(lw_r.key)
+                            state.hidden_labware.update(self._riders(lw_r.key, state))
+                self._push(q, state, "module", 0.6)
             else:
                 self.warnings.append(f"command {index + 1}: {kind} is shown as text only")
                 self._push(dict(self.q), self.state, kind, 0.4)
